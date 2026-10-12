@@ -4,8 +4,9 @@ import "errors"
 
 // Standard domain errors used across storage and handlers.
 var (
-	ErrNotFound    = errors.New("record not found")
-	ErrAmbiguousID = errors.New("duplicate record IDs detected")
+	ErrNotFound              = errors.New("record not found")
+	ErrAmbiguousID           = errors.New("duplicate record IDs detected")
+	ErrRequestEntityTooLarge = errors.New("request entity too large: body exceeds 1 MiB limit")
 )
 
 // Team represents a football club.

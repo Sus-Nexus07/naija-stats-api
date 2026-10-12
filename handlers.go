@@ -38,26 +38,40 @@ func parsePositiveID(param string) (int, error) {
 	return id, nil
 }
 
-// decodeJSON decodes the request body, rejecting unknown fields and trailing data.
-func decodeJSON(r *http.Request, target any) error {
+// maxRequestBodyBytes defines the maximum allowed size (1 MiB) for JSON request bodies.
+const maxRequestBodyBytes = 1 << 20 // 1 MiB
+
+// decodeJSON decodes the request body, rejecting oversized payloads, unknown fields, and trailing data.
+func decodeJSON(w http.ResponseWriter, r *http.Request, target any) error {
 	if r.Body == nil {
 		return errors.New("request body is empty")
 	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
 	defer r.Body.Close()
 
 	dec := json.NewDecoder(r.Body)
 	dec.DisallowUnknownFields()
 
 	if err := dec.Decode(target); err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			return ErrRequestEntityTooLarge
+		}
 		if errors.Is(err, io.EOF) {
 			return errors.New("request body is empty")
 		}
 		return fmt.Errorf("invalid request body: %w", err)
 	}
 
-	// Verify no additional unexpected data after the JSON value
-	if dec.More() {
-		return errors.New("request body contains multiple JSON values")
+	// Verify the stream contains only the single decoded value followed by EOF
+	var trailing struct{}
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			return ErrRequestEntityTooLarge
+		}
+		return errors.New("request body contains multiple JSON values or trailing data")
 	}
 
 	return nil
@@ -98,16 +112,15 @@ func parsePagination(r *http.Request) (page int, limit int, hasPagination bool, 
 	return page, limit, true, nil
 }
 
-// paginateSlice slices an arbitrary slice according to page and limit parameters.
+// paginateSlice slices an arbitrary slice according to page and limit parameters safely.
 func paginateSlice[T any](items []T, page int, limit int) PaginatedResponse[T] {
 	total := len(items)
 	totalPages := 0
-	if total > 0 {
-		totalPages = (total + limit - 1) / limit
+	if total > 0 && limit > 0 {
+		totalPages = 1 + (total-1)/limit
 	}
 
-	start := (page - 1) * limit
-	if start >= total {
+	if total == 0 || page < 1 || limit < 1 || page > totalPages {
 		return PaginatedResponse[T]{
 			Data:       []T{},
 			Page:       page,
@@ -117,9 +130,22 @@ func paginateSlice[T any](items []T, page int, limit int) PaginatedResponse[T] {
 		}
 	}
 
-	end := start + limit
-	if end > total {
+	start := (page - 1) * limit
+	if start >= total || start < 0 {
+		return PaginatedResponse[T]{
+			Data:       []T{},
+			Page:       page,
+			Limit:      limit,
+			Total:      total,
+			TotalPages: totalPages,
+		}
+	}
+
+	var end int
+	if limit >= total-start {
 		end = total
+	} else {
+		end = start + limit
 	}
 
 	return PaginatedResponse[T]{
@@ -158,7 +184,11 @@ func (s *Store) handleGetPlayers(w http.ResponseWriter, r *http.Request) {
 // handleCreatePlayer handles POST /players.
 func (s *Store) handleCreatePlayer(w http.ResponseWriter, r *http.Request) {
 	var req CreatePlayerRequest
-	if err := decodeJSON(r, &req); err != nil {
+	if err := decodeJSON(w, r, &req); err != nil {
+		if errors.Is(err, ErrRequestEntityTooLarge) {
+			writeError(w, http.StatusRequestEntityTooLarge, err.Error())
+			return
+		}
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -221,7 +251,11 @@ func (s *Store) handleUpdatePlayerByID(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req UpdatePlayerRequest
-	if err := decodeJSON(r, &req); err != nil {
+	if err := decodeJSON(w, r, &req); err != nil {
+		if errors.Is(err, ErrRequestEntityTooLarge) {
+			writeError(w, http.StatusRequestEntityTooLarge, err.Error())
+			return
+		}
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -309,7 +343,11 @@ func (s *Store) handleGetTeams(w http.ResponseWriter, r *http.Request) {
 // handleCreateTeam handles POST /teams.
 func (s *Store) handleCreateTeam(w http.ResponseWriter, r *http.Request) {
 	var req CreateTeamRequest
-	if err := decodeJSON(r, &req); err != nil {
+	if err := decodeJSON(w, r, &req); err != nil {
+		if errors.Is(err, ErrRequestEntityTooLarge) {
+			writeError(w, http.StatusRequestEntityTooLarge, err.Error())
+			return
+		}
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -368,7 +406,11 @@ func (s *Store) handleUpdateTeamByID(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req UpdateTeamRequest
-	if err := decodeJSON(r, &req); err != nil {
+	if err := decodeJSON(w, r, &req); err != nil {
+		if errors.Is(err, ErrRequestEntityTooLarge) {
+			writeError(w, http.StatusRequestEntityTooLarge, err.Error())
+			return
+		}
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}

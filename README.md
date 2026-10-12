@@ -8,7 +8,7 @@ A RESTful API built from scratch with Go — no third-party frameworks, using th
 
 ## Tech Stack
 
-- **Language:** Go (1.26+)
+- **Language:** Go (1.22+)
 - **Routing & HTTP:** Standard library `net/http` (`http.ServeMux` with pattern matching)
 - **Serialization:** `encoding/json`
 - **Storage:** Thread-safe in-memory store with atomic JSON persistence (`sync.RWMutex`, temporary file + atomic rename)
@@ -234,6 +234,7 @@ The API strictly validates incoming requests and returns consistent HTTP status 
 - `404 Not Found`: Requested resource ID does not exist.
 - `405 Method Not Allowed`: Unsupported HTTP verb on an endpoint (e.g., `PATCH /players`).
 - `409 Conflict`: Returned if duplicate IDs exist in historical data, preventing accidental corruption.
+- `413 Request Entity Too Large`: Request body exceeds the 1 MiB size limit.
 - `500 Internal Server Error`: Persistence or unexpected server error (logged server-side without leaking internal file paths).
 
 ---

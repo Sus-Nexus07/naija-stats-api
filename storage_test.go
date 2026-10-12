@@ -2,8 +2,10 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 )
 
@@ -267,5 +269,113 @@ func TestStorage_CRUD_UnrelatedRecordsUntouched(t *testing.T) {
 	checkP3After, err := store.GetPlayer(p3.ID)
 	if err != nil || checkP3After.Name != "P3" {
 		t.Errorf("P3 corrupted after P2 deletion: %+v", checkP3After)
+	}
+}
+
+// TestStorage_ConcurrentOperations exercises concurrent read, write, and list
+// operations across players and teams without data races or corruption.
+func TestStorage_ConcurrentOperations(t *testing.T) {
+	tempDir := t.TempDir()
+	playersFile := filepath.Join(tempDir, "players.json")
+	teamsFile := filepath.Join(tempDir, "teams.json")
+
+	store, err := NewStore(playersFile, teamsFile)
+	if err != nil {
+		t.Fatalf("NewStore failed: %v", err)
+	}
+
+	const numWorkers = 20
+	var wg sync.WaitGroup
+
+	errCh := make(chan error, numWorkers*4)
+
+	// Concurrently create players
+	for i := 0; i < numWorkers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			_, err := store.CreatePlayer(CreatePlayerRequest{
+				Name:    fmt.Sprintf("Player-%d", idx),
+				Team:    fmt.Sprintf("Team-%d", idx%5),
+				Country: "Nigeria",
+			})
+			if err != nil {
+				errCh <- fmt.Errorf("CreatePlayer %d failed: %w", idx, err)
+			}
+		}(i)
+	}
+
+	// Concurrently create teams
+	for i := 0; i < numWorkers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			_, err := store.CreateTeam(CreateTeamRequest{
+				Name:    fmt.Sprintf("Team-%d", idx),
+				Country: "Nigeria",
+			})
+			if err != nil {
+				errCh <- fmt.Errorf("CreateTeam %d failed: %w", idx, err)
+			}
+		}(i)
+	}
+
+	// Concurrently list players and teams
+	for i := 0; i < numWorkers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_ = store.ListPlayers(PlayerFilter{})
+			_ = store.ListTeams(TeamFilter{})
+		}()
+	}
+
+	wg.Wait()
+	close(errCh)
+
+	for err := range errCh {
+		t.Errorf("concurrent operation error: %v", err)
+	}
+
+	// Verify exact count of players and teams in memory
+	players := store.ListPlayers(PlayerFilter{})
+	teams := store.ListTeams(TeamFilter{})
+	if len(players) != numWorkers {
+		t.Errorf("expected %d players, got %d", numWorkers, len(players))
+	}
+	if len(teams) != numWorkers {
+		t.Errorf("expected %d teams, got %d", numWorkers, len(teams))
+	}
+
+	// Verify IDs are all unique
+	playerIDs := make(map[int]bool)
+	for _, p := range players {
+		if playerIDs[p.ID] {
+			t.Errorf("duplicate player ID generated during concurrent creation: %d", p.ID)
+		}
+		playerIDs[p.ID] = true
+	}
+
+	teamIDs := make(map[int]bool)
+	for _, tm := range teams {
+		if teamIDs[tm.ID] {
+			t.Errorf("duplicate team ID generated during concurrent creation: %d", tm.ID)
+		}
+		teamIDs[tm.ID] = true
+	}
+
+	// Reload store from disk and verify persistence matches memory
+	reloadedStore, err := NewStore(playersFile, teamsFile)
+	if err != nil {
+		t.Fatalf("failed to reload store from disk: %v", err)
+	}
+
+	reloadedPlayers := reloadedStore.ListPlayers(PlayerFilter{})
+	reloadedTeams := reloadedStore.ListTeams(TeamFilter{})
+	if len(reloadedPlayers) != numWorkers {
+		t.Errorf("persisted player count mismatch: expected %d, got %d", numWorkers, len(reloadedPlayers))
+	}
+	if len(reloadedTeams) != numWorkers {
+		t.Errorf("persisted team count mismatch: expected %d, got %d", numWorkers, len(reloadedTeams))
 	}
 }
