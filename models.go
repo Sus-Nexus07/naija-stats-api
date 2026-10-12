@@ -4,13 +4,13 @@ var nextPlayerID = 1
 var nextTeamID = 1
 
 type Team struct {
-	ID  int  `json:"id"`
+	ID      int    `json:"id"`
 	Name    string `json:"name"`
 	Country string `json:"country"`
 }
 
 type Player struct {
-	ID  int `json:"id"`
+	ID      int    `json:"id"`
 	Name    string `json:"name"`
 	Team    string `json:"team"`
 	Country string `json:"country"`

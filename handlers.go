@@ -1,8 +1,8 @@
 package main
 
 import (
-    "net/http"
 	"encoding/json"
+	"net/http"
 	"strconv"
 )
 
@@ -15,7 +15,7 @@ func playersHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.Method == http.MethodPost {
 		var newPlayer Player
-		err := json.NewDecoder(r.Body) .Decode(&newPlayer)
+		err := json.NewDecoder(r.Body).Decode(&newPlayer)
 		if err != nil {
 			http.Error(w, "Invalid request body", http.StatusBadRequest)
 			return
@@ -32,16 +32,16 @@ func playersHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 func teamsHandler(w http.ResponseWriter, r *http.Request) {
-    w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Content-Type", "application/json")
 
 	if r.Method == http.MethodGet {
-		json.NewEncoder(w) .Encode(teams)
+		json.NewEncoder(w).Encode(teams)
 		return
 	}
 
 	if r.Method == http.MethodPost {
 		var newTeam Team
-		err := json.NewDecoder(r.Body) .Decode(&newTeam)
+		err := json.NewDecoder(r.Body).Decode(&newTeam)
 		if err != nil {
 			http.Error(w, "Invalid request body", http.StatusBadRequest)
 			return
@@ -59,54 +59,54 @@ func teamsHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 func deletePlayerHandler(w http.ResponseWriter, r *http.Request) {
-    w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Content-Type", "application/json")
 
-    idStr := r.URL.Path[len("/players/"):]
-    id, err := strconv.Atoi(idStr)
-    if err != nil {
-        http.Error(w, "Invalid ID", http.StatusBadRequest)
-        return
-    }
+	idStr := r.URL.Path[len("/players/"):]
+	id, err := strconv.Atoi(idStr)
+	if err != nil {
+		http.Error(w, "Invalid ID", http.StatusBadRequest)
+		return
+	}
 
-    for i, p := range players {
-        if p.ID == id {
-            players = append(players[:i], players[i+1:]...)
-            saveData("players.json", players)
-            w.WriteHeader(http.StatusOK)
-            json.NewEncoder(w).Encode(map[string]string{"message": "Player deleted"})
-            return
-        }
-    }
+	for i, p := range players {
+		if p.ID == id {
+			players = append(players[:i], players[i+1:]...)
+			saveData("players.json", players)
+			w.WriteHeader(http.StatusOK)
+			json.NewEncoder(w).Encode(map[string]string{"message": "Player deleted"})
+			return
+		}
+	}
 
-    http.Error(w, "Player not found", http.StatusNotFound)
+	http.Error(w, "Player not found", http.StatusNotFound)
 }
 
 func updatePlayerHandler(w http.ResponseWriter, r *http.Request) {
-    w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Content-Type", "application/json")
 
-    idStr := r.URL.Path[len("/players/"):]
-    id, err := strconv.Atoi(idStr)
-    if err != nil {
-        http.Error(w, "Invalid ID", http.StatusBadRequest)
-        return
-    }
+	idStr := r.URL.Path[len("/players/"):]
+	id, err := strconv.Atoi(idStr)
+	if err != nil {
+		http.Error(w, "Invalid ID", http.StatusBadRequest)
+		return
+	}
 
-    var updated Player
-    err = json.NewDecoder(r.Body).Decode(&updated)
-    if err != nil {
-        http.Error(w, "Invalid request body", http.StatusBadRequest)
-        return
-    }
+	var updated Player
+	err = json.NewDecoder(r.Body).Decode(&updated)
+	if err != nil {
+		http.Error(w, "Invalid request body", http.StatusBadRequest)
+		return
+	}
 
-    for i, p := range players {
-        if p.ID == id {
-            updated.ID = p.ID
-            players[i] = updated
-            saveData("players.json", players)
-            json.NewEncoder(w).Encode(players[i])
-            return
-        }
-    }
+	for i, p := range players {
+		if p.ID == id {
+			updated.ID = p.ID
+			players[i] = updated
+			saveData("players.json", players)
+			json.NewEncoder(w).Encode(players[i])
+			return
+		}
+	}
 
-    http.Error(w, "Player not found", http.StatusNotFound)
+	http.Error(w, "Player not found", http.StatusNotFound)
 }
