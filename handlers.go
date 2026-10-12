@@ -2,111 +2,443 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
 	"net/http"
 	"strconv"
+	"strings"
 )
 
-func playersHandler(w http.ResponseWriter, r *http.Request) {
+// writeJSON writes a JSON response with status code and Content-Type header.
+func writeJSON(w http.ResponseWriter, status int, data any) {
 	w.Header().Set("Content-Type", "application/json")
-
-	if r.Method == http.MethodGet {
-		json.NewEncoder(w).Encode(players)
-		return
+	w.WriteHeader(status)
+	if err := json.NewEncoder(w).Encode(data); err != nil {
+		log.Printf("[ERROR] failed to write JSON response: %v", err)
 	}
-	if r.Method == http.MethodPost {
-		var newPlayer Player
-		err := json.NewDecoder(r.Body).Decode(&newPlayer)
-		if err != nil {
-			http.Error(w, "Invalid request body", http.StatusBadRequest)
-			return
-		}
-		newPlayer.ID = nextPlayerID
-		nextPlayerID++
-		players = append(players, newPlayer)
-		saveData("players.json", players)
-		w.WriteHeader(http.StatusCreated)
-		json.NewEncoder(w).Encode(players)
-		return
-	}
-	http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 }
 
-func teamsHandler(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "application/json")
-
-	if r.Method == http.MethodGet {
-		json.NewEncoder(w).Encode(teams)
-		return
-	}
-
-	if r.Method == http.MethodPost {
-		var newTeam Team
-		err := json.NewDecoder(r.Body).Decode(&newTeam)
-		if err != nil {
-			http.Error(w, "Invalid request body", http.StatusBadRequest)
-			return
-		}
-		newTeam.ID = nextTeamID
-		nextTeamID++
-		teams = append(teams, newTeam)
-		saveData("teams.json", teams)
-		w.WriteHeader(http.StatusCreated)
-		json.NewEncoder(w).Encode(teams)
-		return
-	}
-
-	http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+// writeError writes a JSON error response with status code.
+func writeError(w http.ResponseWriter, status int, message string) {
+	writeJSON(w, status, map[string]string{"error": message})
 }
 
-func deletePlayerHandler(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "application/json")
-
-	idStr := r.URL.Path[len("/players/"):]
-	id, err := strconv.Atoi(idStr)
-	if err != nil {
-		http.Error(w, "Invalid ID", http.StatusBadRequest)
-		return
+// parsePositiveID validates and parses a positive integer ID from a URL parameter.
+func parsePositiveID(param string) (int, error) {
+	param = strings.TrimSpace(param)
+	if param == "" {
+		return 0, errors.New("ID is required")
 	}
-
-	for i, p := range players {
-		if p.ID == id {
-			players = append(players[:i], players[i+1:]...)
-			saveData("players.json", players)
-			w.WriteHeader(http.StatusOK)
-			json.NewEncoder(w).Encode(map[string]string{"message": "Player deleted"})
-			return
-		}
+	id, err := strconv.Atoi(param)
+	if err != nil || id <= 0 {
+		return 0, errors.New("ID must be a positive integer")
 	}
-
-	http.Error(w, "Player not found", http.StatusNotFound)
+	return id, nil
 }
 
-func updatePlayerHandler(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "application/json")
+// decodeJSON decodes the request body, rejecting unknown fields and trailing data.
+func decodeJSON(r *http.Request, target any) error {
+	if r.Body == nil {
+		return errors.New("request body is empty")
+	}
+	defer r.Body.Close()
 
-	idStr := r.URL.Path[len("/players/"):]
-	id, err := strconv.Atoi(idStr)
-	if err != nil {
-		http.Error(w, "Invalid ID", http.StatusBadRequest)
-		return
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+
+	if err := dec.Decode(target); err != nil {
+		if errors.Is(err, io.EOF) {
+			return errors.New("request body is empty")
+		}
+		return fmt.Errorf("invalid request body: %w", err)
 	}
 
-	var updated Player
-	err = json.NewDecoder(r.Body).Decode(&updated)
-	if err != nil {
-		http.Error(w, "Invalid request body", http.StatusBadRequest)
-		return
+	// Verify no additional unexpected data after the JSON value
+	if dec.More() {
+		return errors.New("request body contains multiple JSON values")
 	}
 
-	for i, p := range players {
-		if p.ID == id {
-			updated.ID = p.ID
-			players[i] = updated
-			saveData("players.json", players)
-			json.NewEncoder(w).Encode(players[i])
-			return
+	return nil
+}
+
+// parsePagination extracts page and limit from query parameters if present.
+func parsePagination(r *http.Request) (page int, limit int, hasPagination bool, err error) {
+	query := r.URL.Query()
+	pageStr := query.Get("page")
+	limitStr := query.Get("limit")
+
+	if pageStr == "" && limitStr == "" {
+		return 0, 0, false, nil
+	}
+
+	page = 1
+	limit = 10
+
+	if pageStr != "" {
+		p, err := strconv.Atoi(pageStr)
+		if err != nil || p <= 0 {
+			return 0, 0, false, errors.New("'page' parameter must be a positive integer")
+		}
+		page = p
+	}
+
+	if limitStr != "" {
+		l, err := strconv.Atoi(limitStr)
+		if err != nil || l <= 0 {
+			return 0, 0, false, errors.New("'limit' parameter must be a positive integer")
+		}
+		if l > 100 {
+			return 0, 0, false, errors.New("'limit' parameter cannot exceed 100")
+		}
+		limit = l
+	}
+
+	return page, limit, true, nil
+}
+
+// paginateSlice slices an arbitrary slice according to page and limit parameters.
+func paginateSlice[T any](items []T, page int, limit int) PaginatedResponse[T] {
+	total := len(items)
+	totalPages := 0
+	if total > 0 {
+		totalPages = (total + limit - 1) / limit
+	}
+
+	start := (page - 1) * limit
+	if start >= total {
+		return PaginatedResponse[T]{
+			Data:       []T{},
+			Page:       page,
+			Limit:      limit,
+			Total:      total,
+			TotalPages: totalPages,
 		}
 	}
 
-	http.Error(w, "Player not found", http.StatusNotFound)
+	end := start + limit
+	if end > total {
+		end = total
+	}
+
+	return PaginatedResponse[T]{
+		Data:       items[start:end],
+		Page:       page,
+		Limit:      limit,
+		Total:      total,
+		TotalPages: totalPages,
+	}
+}
+
+// handleGetPlayers handles GET /players with search, filter, and pagination.
+func (s *Store) handleGetPlayers(w http.ResponseWriter, r *http.Request) {
+	filter := PlayerFilter{
+		Country: r.URL.Query().Get("country"),
+		Team:    r.URL.Query().Get("team"),
+		Search:  r.URL.Query().Get("search"),
+	}
+
+	page, limit, paginated, err := parsePagination(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	players := s.ListPlayers(filter)
+
+	if paginated {
+		writeJSON(w, http.StatusOK, paginateSlice(players, page, limit))
+		return
+	}
+
+	writeJSON(w, http.StatusOK, players)
+}
+
+// handleCreatePlayer handles POST /players.
+func (s *Store) handleCreatePlayer(w http.ResponseWriter, r *http.Request) {
+	var req CreatePlayerRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	if strings.TrimSpace(req.Name) == "" {
+		writeError(w, http.StatusBadRequest, "field 'name' is required and cannot be empty")
+		return
+	}
+	if strings.TrimSpace(req.Team) == "" {
+		writeError(w, http.StatusBadRequest, "field 'team' is required and cannot be empty")
+		return
+	}
+	if strings.TrimSpace(req.Country) == "" {
+		writeError(w, http.StatusBadRequest, "field 'country' is required and cannot be empty")
+		return
+	}
+
+	player, err := s.CreatePlayer(req)
+	if err != nil {
+		log.Printf("[ERROR] failed to create player: %v", err)
+		writeError(w, http.StatusInternalServerError, "failed to persist player record")
+		return
+	}
+
+	writeJSON(w, http.StatusCreated, player)
+}
+
+// handleGetPlayerByID handles GET /players/{id}.
+func (s *Store) handleGetPlayerByID(w http.ResponseWriter, r *http.Request) {
+	id, err := parsePositiveID(r.PathValue("id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	player, err := s.GetPlayer(id)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			writeError(w, http.StatusNotFound, "player not found")
+			return
+		}
+		if errors.Is(err, ErrAmbiguousID) {
+			writeError(w, http.StatusConflict, fmt.Sprintf("data integrity conflict: %v", err))
+			return
+		}
+		log.Printf("[ERROR] failed to get player %d: %v", id, err)
+		writeError(w, http.StatusInternalServerError, "internal server error")
+		return
+	}
+
+	writeJSON(w, http.StatusOK, player)
+}
+
+// handleUpdatePlayerByID handles PUT /players/{id}.
+func (s *Store) handleUpdatePlayerByID(w http.ResponseWriter, r *http.Request) {
+	id, err := parsePositiveID(r.PathValue("id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	var req UpdatePlayerRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	if strings.TrimSpace(req.Name) == "" {
+		writeError(w, http.StatusBadRequest, "field 'name' is required and cannot be empty")
+		return
+	}
+	if strings.TrimSpace(req.Team) == "" {
+		writeError(w, http.StatusBadRequest, "field 'team' is required and cannot be empty")
+		return
+	}
+	if strings.TrimSpace(req.Country) == "" {
+		writeError(w, http.StatusBadRequest, "field 'country' is required and cannot be empty")
+		return
+	}
+
+	player, err := s.UpdatePlayer(id, req)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			writeError(w, http.StatusNotFound, "player not found")
+			return
+		}
+		if errors.Is(err, ErrAmbiguousID) {
+			writeError(w, http.StatusConflict, fmt.Sprintf("data integrity conflict: %v", err))
+			return
+		}
+		log.Printf("[ERROR] failed to update player %d: %v", id, err)
+		writeError(w, http.StatusInternalServerError, "failed to persist player update")
+		return
+	}
+
+	writeJSON(w, http.StatusOK, player)
+}
+
+// handleDeletePlayerByID handles DELETE /players/{id}.
+func (s *Store) handleDeletePlayerByID(w http.ResponseWriter, r *http.Request) {
+	id, err := parsePositiveID(r.PathValue("id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	err = s.DeletePlayer(id)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			writeError(w, http.StatusNotFound, "player not found")
+			return
+		}
+		if errors.Is(err, ErrAmbiguousID) {
+			writeError(w, http.StatusConflict, fmt.Sprintf("data integrity conflict: %v", err))
+			return
+		}
+		log.Printf("[ERROR] failed to delete player %d: %v", id, err)
+		writeError(w, http.StatusInternalServerError, "failed to persist player deletion")
+		return
+	}
+
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// handleGetTeams handles GET /teams with search, filter, and pagination.
+func (s *Store) handleGetTeams(w http.ResponseWriter, r *http.Request) {
+	filter := TeamFilter{
+		Country: r.URL.Query().Get("country"),
+		Search:  r.URL.Query().Get("search"),
+	}
+
+	page, limit, paginated, err := parsePagination(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	teams := s.ListTeams(filter)
+
+	if paginated {
+		writeJSON(w, http.StatusOK, paginateSlice(teams, page, limit))
+		return
+	}
+
+	writeJSON(w, http.StatusOK, teams)
+}
+
+// handleCreateTeam handles POST /teams.
+func (s *Store) handleCreateTeam(w http.ResponseWriter, r *http.Request) {
+	var req CreateTeamRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	if strings.TrimSpace(req.Name) == "" {
+		writeError(w, http.StatusBadRequest, "field 'name' is required and cannot be empty")
+		return
+	}
+	if strings.TrimSpace(req.Country) == "" {
+		writeError(w, http.StatusBadRequest, "field 'country' is required and cannot be empty")
+		return
+	}
+
+	team, err := s.CreateTeam(req)
+	if err != nil {
+		log.Printf("[ERROR] failed to create team: %v", err)
+		writeError(w, http.StatusInternalServerError, "failed to persist team record")
+		return
+	}
+
+	writeJSON(w, http.StatusCreated, team)
+}
+
+// handleGetTeamByID handles GET /teams/{id}.
+func (s *Store) handleGetTeamByID(w http.ResponseWriter, r *http.Request) {
+	id, err := parsePositiveID(r.PathValue("id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	team, err := s.GetTeam(id)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			writeError(w, http.StatusNotFound, "team not found")
+			return
+		}
+		if errors.Is(err, ErrAmbiguousID) {
+			writeError(w, http.StatusConflict, fmt.Sprintf("data integrity conflict: %v", err))
+			return
+		}
+		log.Printf("[ERROR] failed to get team %d: %v", id, err)
+		writeError(w, http.StatusInternalServerError, "internal server error")
+		return
+	}
+
+	writeJSON(w, http.StatusOK, team)
+}
+
+// handleUpdateTeamByID handles PUT /teams/{id}.
+func (s *Store) handleUpdateTeamByID(w http.ResponseWriter, r *http.Request) {
+	id, err := parsePositiveID(r.PathValue("id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	var req UpdateTeamRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	if strings.TrimSpace(req.Name) == "" {
+		writeError(w, http.StatusBadRequest, "field 'name' is required and cannot be empty")
+		return
+	}
+	if strings.TrimSpace(req.Country) == "" {
+		writeError(w, http.StatusBadRequest, "field 'country' is required and cannot be empty")
+		return
+	}
+
+	team, err := s.UpdateTeam(id, req)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			writeError(w, http.StatusNotFound, "team not found")
+			return
+		}
+		if errors.Is(err, ErrAmbiguousID) {
+			writeError(w, http.StatusConflict, fmt.Sprintf("data integrity conflict: %v", err))
+			return
+		}
+		log.Printf("[ERROR] failed to update team %d: %v", id, err)
+		writeError(w, http.StatusInternalServerError, "failed to persist team update")
+		return
+	}
+
+	writeJSON(w, http.StatusOK, team)
+}
+
+// handleDeleteTeamByID handles DELETE /teams/{id}.
+func (s *Store) handleDeleteTeamByID(w http.ResponseWriter, r *http.Request) {
+	id, err := parsePositiveID(r.PathValue("id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	err = s.DeleteTeam(id)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			writeError(w, http.StatusNotFound, "team not found")
+			return
+		}
+		if errors.Is(err, ErrAmbiguousID) {
+			writeError(w, http.StatusConflict, fmt.Sprintf("data integrity conflict: %v", err))
+			return
+		}
+		log.Printf("[ERROR] failed to delete team %d: %v", id, err)
+		writeError(w, http.StatusInternalServerError, "failed to persist team deletion")
+		return
+	}
+
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// RegisterRoutes registers all player and team routes onto an http.ServeMux.
+func (s *Store) RegisterRoutes(mux *http.ServeMux) {
+	// Players endpoints
+	mux.HandleFunc("GET /players", s.handleGetPlayers)
+	mux.HandleFunc("POST /players", s.handleCreatePlayer)
+	mux.HandleFunc("GET /players/{id}", s.handleGetPlayerByID)
+	mux.HandleFunc("PUT /players/{id}", s.handleUpdatePlayerByID)
+	mux.HandleFunc("DELETE /players/{id}", s.handleDeletePlayerByID)
+
+	// Teams endpoints
+	mux.HandleFunc("GET /teams", s.handleGetTeams)
+	mux.HandleFunc("POST /teams", s.handleCreateTeam)
+	mux.HandleFunc("GET /teams/{id}", s.handleGetTeamByID)
+	mux.HandleFunc("PUT /teams/{id}", s.handleUpdateTeamByID)
+	mux.HandleFunc("DELETE /teams/{id}", s.handleDeleteTeamByID)
 }
